@@ -719,7 +719,12 @@ async fn engine_metrics(State(state): State<Arc<AppState>>, headers: http::Heade
         .as_deref()
         .map(RouterManager::worker_registry)
         .unwrap_or(&state.context.worker_registry);
-    let body = crate::engine_metrics::scrape_engine_metrics(registry, &state.context.client).await;
+    let body = crate::engine_metrics::scrape_engine_metrics(
+        registry,
+        &state.context.client,
+        crate::engine_metrics::DEFAULT_SCRAPE_TIMEOUT,
+    )
+    .await;
     (
         [(
             http::header::CONTENT_TYPE,
