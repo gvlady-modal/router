@@ -709,6 +709,27 @@ async fn get_loads(State(state): State<Arc<AppState>>, headers: http::HeaderMap)
     state.router.get_worker_loads().await
 }
 
+async fn engine_metrics(State(state): State<Arc<AppState>>, headers: http::HeaderMap) -> Response {
+    if let Err(response) = authorize_request(&state, &headers).await {
+        return response;
+    }
+
+    let registry = state
+        .router_manager
+        .as_deref()
+        .map(RouterManager::worker_registry)
+        .unwrap_or(&state.context.worker_registry);
+    let body = crate::engine_metrics::scrape_engine_metrics(registry, &state.context.client).await;
+    (
+        [(
+            http::header::CONTENT_TYPE,
+            crate::engine_metrics::PROMETHEUS_CONTENT_TYPE,
+        )],
+        body,
+    )
+        .into_response()
+}
+
 async fn scheduling_diagnostics(
     State(state): State<Arc<AppState>>,
     headers: http::HeaderMap,
@@ -1082,6 +1103,7 @@ pub fn build_app_with_wasm_middleware(
         .route("/list_workers", get(list_workers))
         .route("/flush_cache", post(flush_cache))
         .route("/get_loads", get(get_loads))
+        .route("/engine_metrics", get(engine_metrics))
         .route("/scheduling/diagnostics", get(scheduling_diagnostics))
         .route("/finish_session", post(finish_session));
 

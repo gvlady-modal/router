@@ -133,6 +133,10 @@ pub fn init_metrics() {
         "vllm_router_processed_requests_total",
         "Total requests processed by each worker"
     );
+    describe_counter!(
+        "vllm_router_engine_metrics_scrape_errors_total",
+        "Total worker /metrics scrape failures during /engine_metrics aggregation by engine type and reason"
+    );
 
     // Policy metrics
     describe_counter!(
@@ -961,6 +965,15 @@ impl RouterMetrics {
     pub fn record_processed_request(label: &str) {
         counter!("vllm_router_processed_requests_total",
             "worker" => label.to_owned()
+        )
+        .increment(1);
+    }
+
+    pub fn record_engine_metrics_scrape_error(engine_type: &'static str, reason: &'static str) {
+        counter!(
+            "vllm_router_engine_metrics_scrape_errors_total",
+            "engine_type" => engine_type,
+            "reason" => reason
         )
         .increment(1);
     }
@@ -2066,6 +2079,7 @@ mod tests {
         RouterMetrics::set_worker_health("http://worker1", true);
         RouterMetrics::set_worker_load("http://worker1", 10);
         RouterMetrics::record_processed_request("http://worker1");
+        RouterMetrics::record_engine_metrics_scrape_error("prefill", "timeout");
 
         RouterMetrics::record_policy_decision("random", "http://worker1");
         RouterMetrics::record_cache_hit();
