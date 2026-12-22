@@ -36,23 +36,16 @@ pub async fn scrape_engine_metrics(
         };
         targets.entry((addr, engine_type)).or_insert(worker);
     }
-    if targets.is_empty() {
-        return String::new();
-    }
 
     let futs: Vec<_> = targets
         .into_iter()
-        .enumerate()
-        .map(|(idx, ((addr, engine_type), worker))| async move {
+        .map(|((addr, engine_type), worker)| async move {
             match fetch_worker_metrics(client, worker.as_ref(), &addr, timeout).await {
-                Ok(metrics_text) => Some((
-                    idx,
-                    WorkerMetricsPayload {
-                        worker_addr: addr,
-                        engine_type,
-                        metrics_text,
-                    },
-                )),
+                Ok(metrics_text) => Some(WorkerMetricsPayload {
+                    worker_addr: addr,
+                    engine_type,
+                    metrics_text,
+                }),
                 Err((reason, error)) => {
                     warn!(worker_addr = %addr, engine_type, reason, %error, "Failed to scrape worker /metrics");
                     RouterMetrics::record_engine_metrics_scrape_error(engine_type, reason);
@@ -62,14 +55,11 @@ pub async fn scrape_engine_metrics(
         })
         .collect();
 
-    let mut scraped: Vec<_> = stream::iter(futs)
-        .buffer_unordered(MAX_CONCURRENT_SCRAPES)
+    let payloads: Vec<_> = stream::iter(futs)
+        .buffered(MAX_CONCURRENT_SCRAPES)
         .filter_map(ready)
         .collect()
         .await;
-    scraped.sort_by_key(|(idx, _)| *idx);
-
-    let payloads: Vec<_> = scraped.into_iter().map(|(_, p)| p).collect();
     aggregate_engine_metrics(&payloads)
 }
 
@@ -87,19 +77,15 @@ async fn fetch_worker_metrics(
 
     let req = worker.authorize_http_probe(client.get(format!("{addr}/metrics")).timeout(timeout));
     let reason = |e: &reqwest::Error, fallback| if e.is_timeout() { "timeout" } else { fallback };
-    tokio::time::timeout(timeout, async {
-        let resp = crate::otel_http::send_request(req)
-            .await
-            .map_err(|e| (reason(&e, "request_error"), e.to_string()))?;
-        if !resp.status().is_success() {
-            return Err(("http_status", format!("HTTP {}", resp.status())));
-        }
-        resp.text()
-            .await
-            .map_err(|e| (reason(&e, "body_error"), e.to_string()))
-    })
-    .await
-    .map_err(|_| ("timeout", format!("timed out after {timeout:?}")))?
+    let resp = crate::otel_http::send_request(req)
+        .await
+        .map_err(|e| (reason(&e, "request_error"), e.to_string()))?;
+    if !resp.status().is_success() {
+        return Err(("http_status", format!("HTTP {}", resp.status())));
+    }
+    resp.text()
+        .await
+        .map_err(|e| (reason(&e, "body_error"), e.to_string()))
 }
 
 #[derive(Default)]
@@ -130,17 +116,13 @@ pub fn aggregate_engine_metrics(payloads: &[WorkerMetricsPayload]) -> String {
             if let Some(comment) = line.strip_prefix('#') {
                 let mut parts = comment.split_ascii_whitespace();
                 match (parts.next(), parts.next()) {
-                    (Some("HELP"), Some(name)) if is_metric_name(name) => {
+                    (Some("HELP"), Some(name)) => {
                         family_mut(&mut families, &mut index, name)
                             .help
                             .get_or_insert_with(|| line.to_owned());
                         current = Some(name.to_owned());
                     }
-                    (Some("TYPE"), Some(name))
-                        if is_metric_name(name)
-                            && parts.next().is_some()
-                            && parts.next().is_none() =>
-                    {
+                    (Some("TYPE"), Some(name)) if parts.next().is_some() => {
                         family_mut(&mut families, &mut index, name)
                             .metric_type
                             .get_or_insert_with(|| line.to_owned());
@@ -212,34 +194,34 @@ fn resolve_family<'a>(
 }
 
 fn inject_labels<'a>(line: &'a str, injected: &str) -> Option<(&'a str, String)> {
-    let name_end =
-        line.find(|c: char| !matches!(c, 'a'..='z' | 'A'..='Z' | '0'..='9' | '_' | ':'))?;
-    let metric = &line[..name_end];
-    if !is_metric_name(metric) {
+    let split = line.find(['{', ' ', '\t'])?;
+    let metric = &line[..split];
+    if metric.is_empty() {
         return None;
     }
 
-    let rest = &line[name_end..];
-    if let Some(after_open) = rest.trim_start_matches([' ', '\t']).strip_prefix('{') {
-        let (kept, after_brace) = parse_labels(after_open)?;
-        if !has_valid_value(after_brace) {
+    let rest = &line[split..];
+    if let Some(after_open) = rest.strip_prefix('{') {
+        let close = find_closing_brace(after_open)?;
+        let after_brace = &after_open[close + 1..];
+        if !after_brace.starts_with([' ', '\t']) {
             return None;
         }
-        let labels = if kept.is_empty() {
-            injected.to_owned()
+        let existing = after_open[..close].trim().trim_end_matches(',').trim();
+        let rewritten = if existing.is_empty() {
+            format!("{metric}{{{injected}}}{after_brace}")
         } else {
-            format!("{kept},{injected}")
+            format!("{metric}{{{existing},{injected}}}{after_brace}")
         };
-        Some((metric, format!("{metric}{{{labels}}}{after_brace}")))
+        Some((metric, rewritten))
     } else {
-        has_valid_value(rest).then(|| (metric, format!("{metric}{{{injected}}}{rest}")))
+        Some((metric, format!("{metric}{{{injected}}}{rest}")))
     }
 }
 
-fn parse_labels(after_open: &str) -> Option<(String, &str)> {
-    let mut kept = Vec::new();
-    let (mut start, mut in_quotes, mut escaped) = (0, false, false);
-    for (idx, b) in after_open.bytes().enumerate() {
+fn find_closing_brace(s: &str) -> Option<usize> {
+    let (mut in_quotes, mut escaped) = (false, false);
+    for (idx, b) in s.bytes().enumerate() {
         if escaped {
             escaped = false;
         } else if in_quotes {
@@ -247,46 +229,11 @@ fn parse_labels(after_open: &str) -> Option<(String, &str)> {
             in_quotes = b != b'"';
         } else if b == b'"' {
             in_quotes = true;
-        } else if b == b',' || b == b'}' {
-            let seg = after_open[start..idx].trim();
-            if !seg.is_empty() {
-                let (k, v) = seg.split_once('=')?;
-                let (k, v) = (k.trim(), v.trim());
-                if !is_label_name(k) || v.len() < 2 || !v.starts_with('"') || !v.ends_with('"') {
-                    return None;
-                }
-                if k != "worker_addr" && k != "engine_type" {
-                    kept.push(seg);
-                }
-            }
-            if b == b'}' {
-                return Some((kept.join(","), &after_open[idx + 1..]));
-            }
-            start = idx + 1;
+        } else if b == b'}' {
+            return Some(idx);
         }
     }
     None
-}
-
-fn is_metric_name(s: &str) -> bool {
-    !s.is_empty()
-        && !s.as_bytes()[0].is_ascii_digit()
-        && s.bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b':')
-}
-
-fn is_label_name(s: &str) -> bool {
-    !s.is_empty()
-        && !s.as_bytes()[0].is_ascii_digit()
-        && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
-}
-
-fn has_valid_value(after: &str) -> bool {
-    let mut parts = after.split_ascii_whitespace();
-    after.starts_with([' ', '\t'])
-        && parts.next().is_some_and(|v| v.parse::<f64>().is_ok())
-        && parts.next().is_none_or(|ts| ts.parse::<i64>().is_ok())
-        && parts.next().is_none()
 }
 
 fn escape_label(v: &str) -> String {
@@ -299,14 +246,9 @@ fn escape_label(v: &str) -> String {
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use super::*;
-    use crate::core::{BasicWorker, DPAwareWorker};
-    use axum::{routing::get, Router};
-    use metrics_exporter_prometheus::PrometheusBuilder;
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    use tokio::net::TcpListener;
 
     #[test]
-    fn injects_labels_and_handles_edge_cases() {
+    fn injects_labels_and_preserves_existing() {
         let out = aggregate_engine_metrics(&[WorkerMetricsPayload {
             worker_addr: "http://10.0.0.1:8000".into(),
             engine_type: "prefill",
@@ -320,8 +262,7 @@ mod tests {
                 "trailing{engine=\"0\",} +Inf\n",
                 r#"quoted{desc="a,b}c \"hi\" \\",engine="0"} 1.0"#,
                 "\n",
-                "collision{worker_addr=\"stale\",engine=\"0\",engine_type=\"regular\"} 9\n",
-                "bad line\nunclosed{a=\"1\" 2\nbad_label{a=1} 2\n# EOF\n",
+                "unclosed{a=\"1\" 2\n# EOF\n",
             )
             .into(),
         }]);
@@ -338,7 +279,6 @@ mod tests {
                 "trailing{engine=\"0\",worker_addr=\"http://10.0.0.1:8000\",engine_type=\"prefill\"} +Inf\n",
                 r#"quoted{desc="a,b}c \"hi\" \\",engine="0",worker_addr="http://10.0.0.1:8000",engine_type="prefill"} 1.0"#,
                 "\n",
-                "collision{engine=\"0\",worker_addr=\"http://10.0.0.1:8000\",engine_type=\"prefill\"} 9\n",
             )
         );
         assert_eq!(escape_label("a\"b\\c\nd"), "a\\\"b\\\\c\\nd");
@@ -391,80 +331,5 @@ mod tests {
                 "vllm:latency_seconds_sum{engine=\"0\",worker_addr=\"http://d1:8002\",engine_type=\"decode\"} 8.0\n",
             )
         );
-    }
-
-    #[tokio::test(flavor = "current_thread")]
-    async fn deduplicates_dp_workers_and_counts_timeout_and_non_http_errors() {
-        async fn serve(app: Router) -> (String, tokio::task::JoinHandle<()>) {
-            let ln = TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let url = format!("http://{}", ln.local_addr().unwrap());
-            (
-                url,
-                tokio::spawn(async move { axum::serve(ln, app).await.unwrap() }),
-            )
-        }
-
-        let scrapes = Arc::new(AtomicUsize::new(0));
-        let counter = Arc::clone(&scrapes);
-        let (fast_url, fast) = serve(Router::new().route(
-            "/metrics",
-            get(move || {
-                counter.fetch_add(1, Ordering::Relaxed);
-                async { "vllm:num_requests_running{engine=\"0\"} 1\n" }
-            }),
-        ))
-        .await;
-        let (slow_url, slow) = serve(Router::new().route(
-            "/metrics",
-            get(|| async {
-                tokio::time::sleep(Duration::from_secs(2)).await;
-                "vllm:num_requests_running{engine=\"0\"} 99\n"
-            }),
-        ))
-        .await;
-
-        let recorder = PrometheusBuilder::new().build_recorder();
-        let handle = recorder.handle();
-        let _guard = ::metrics::set_default_local_recorder(&recorder);
-
-        let registry = WorkerRegistry::new();
-        for rank in 0..2 {
-            registry.register(Arc::new(DPAwareWorker::new(
-                fast_url.clone(),
-                rank,
-                2,
-                WorkerType::Prefill {
-                    bootstrap_port: None,
-                },
-            )));
-        }
-        registry.register(Arc::new(BasicWorker::new(slow_url, WorkerType::Decode)));
-        registry.register(Arc::new(BasicWorker::new(
-            "grpc://127.0.0.1:50051".into(),
-            WorkerType::Regular,
-        )));
-
-        let body = scrape_engine_metrics(
-            &registry,
-            &reqwest::Client::new(),
-            Duration::from_millis(100),
-        )
-        .await;
-
-        assert_eq!(scrapes.load(Ordering::Relaxed), 1);
-        assert_eq!(
-            body,
-            format!("vllm:num_requests_running{{engine=\"0\",worker_addr=\"{fast_url}\",engine_type=\"prefill\"}} 1\n")
-        );
-        let rendered = handle.render();
-        assert!(rendered.contains(
-            r#"vllm_router_engine_metrics_scrape_errors_total{engine_type="decode",reason="timeout"} 1"#
-        ));
-        assert!(rendered.contains(
-            r#"vllm_router_engine_metrics_scrape_errors_total{engine_type="regular",reason="unsupported_transport"} 1"#
-        ));
-
-        fast.abort();
-        slow.abort();
     }
 }

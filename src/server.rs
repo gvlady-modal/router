@@ -714,13 +714,8 @@ async fn engine_metrics(State(state): State<Arc<AppState>>, headers: http::Heade
         return response;
     }
 
-    let registry = state
-        .router_manager
-        .as_deref()
-        .map(RouterManager::worker_registry)
-        .unwrap_or(&state.context.worker_registry);
     let body = crate::engine_metrics::scrape_engine_metrics(
-        registry,
+        &state.context.worker_registry,
         &state.context.client,
         crate::engine_metrics::DEFAULT_SCRAPE_TIMEOUT,
     )

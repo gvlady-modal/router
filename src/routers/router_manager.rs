@@ -392,11 +392,6 @@ impl RouterManager {
         }
     }
 
-    /// Shared worker registry owned by this manager.
-    pub fn worker_registry(&self) -> &Arc<WorkerRegistry> {
-        &self.worker_registry
-    }
-
     /// List all workers
     pub fn list_workers(&self) -> WorkerListResponse {
         let workers = self.worker_registry.get_all_with_ids();
