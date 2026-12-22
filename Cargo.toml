@@ -196,6 +196,10 @@ name = "completion_preparation"
 path = "tests/rust/completion_preparation.rs"
 
 [[test]]
+name = "engine_metrics_test"
+path = "tests/rust/engine_metrics_test.rs"
+
+[[test]]
 name = "grpc_completion_frontend"
 path = "tests/rust/grpc_completion_frontend.rs"
 
